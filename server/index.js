@@ -77,7 +77,13 @@ async function readHeartbeat() {
 // ---- main loop --------------------------------------------------------------
 
 async function runTick({ manualFolderId = null } = {}) {
-  if (state.scanning) return
+  if (state.scanning) {
+    // scheduled ticks just skip (the next one in 10s will catch up), but a
+    // manual "Commit now" must never silently no-op - wait for the in-flight
+    // tick, then run.
+    if (manualFolderId == null) return
+    while (state.scanning) await new Promise((r) => setTimeout(r, 50))
+  }
   state.scanning = true
   try {
     await syncProposals()

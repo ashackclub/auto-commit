@@ -35,10 +35,12 @@ export async function git(gitdir, worktree, args, opts = {}) {
 }
 
 // [{path, code}] from porcelain v1, -uall so untracked files list individually.
+// -z (NUL-separated) is mandatory: plain porcelain QUOTES paths containing
+// spaces ("my file.txt"), which then fails to stat. -z never quotes.
 export async function status(gitdir, worktree) {
-  const out = await git(gitdir, worktree, ['status', '--porcelain=v1', '-uall', '--no-renames'])
+  const out = await git(gitdir, worktree, ['status', '--porcelain=v1', '-z', '-uall', '--no-renames'])
   return out
-    .split('\n')
+    .split('\0')
     .filter(Boolean)
     .map((line) => ({ code: line.slice(0, 2), path: line.slice(3) }))
 }

@@ -167,3 +167,25 @@ test('cadence keeps a lone save pending', async () => {
   const res2 = await tickFolder({ db, cfg, folder: folderRow(), now: Date.now() })
   assert.equal(res2.released.length, 2)
 })
+
+test('files with spaces and unicode in their names are committed', async () => {
+  // regression: porcelain v1 QUOTES such paths ("my file.txt"), which used to
+  // make stat() miss and the file silently never commit
+  const spaced = path.join(worktree, 'New Text Document.txt')
+  const uni = path.join(worktree, '皇帝.jpg')
+  await writeFile(spaced, 'spaced name content')
+  await writeFile(uni, 'unicode name content')
+  const old = Date.now() - 180000
+  await utimes(spaced, new Date(old), new Date(old))
+  await utimes(uni, new Date(old), new Date(old))
+
+  const res = await tickFolder({ db, cfg, folder: folderRow(), now: Date.now(), manual: true })
+  assert.equal(res.error, null)
+  assert.equal(res.released.length, 1, `expected 1 commit, got ${res.released.length}`)
+  assert.match(res.released[0].body, /New Text Document\.txt/)
+  assert.match(res.released[0].body, /皇帝\.jpg/)
+
+  // both files are actually clean in git afterwards
+  const rows = await G.status(gitdir, worktree)
+  assert.deepEqual(rows, [], `expected clean worktree, got ${JSON.stringify(rows)}`)
+})

@@ -310,9 +310,10 @@ function cleanupDeletions(db, folderId, stillDeleted) {
 
 // Describe what changed in an edit save: counts + names by kind.
 async function describeChanges(gitdir, worktree, paths) {
-  const out = await G.git(gitdir, worktree, ['status', '--porcelain=v1', '-uall', '--', ...paths])
+  // -z again: porcelain quotes spaced paths, which would garble the body
+  const out = await G.git(gitdir, worktree, ['status', '--porcelain=v1', '-z', '-uall', '--', ...paths])
   const entries = []
-  for (const line of out.split('\n').filter(Boolean)) {
+  for (const line of out.split('\0').filter(Boolean)) {
     const code = line.slice(0, 2)
     const p = line.slice(3)
     const name = path.basename(p)
