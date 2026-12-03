@@ -1,0 +1,15 @@
+{
+  "name": "auto-commit",
+  "version": "1.0.0",
+  "description": "AS Hack Club's Auto-Commit software. Watches OneDrive User Profiles folders and auto-commits changes to GitHub.",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "test": "node --test test/",
+    "server": "node server/index.js",
+    "agent": "node agent/index.js"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
