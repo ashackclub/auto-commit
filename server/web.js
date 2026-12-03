@@ -393,7 +393,7 @@ ${flash ? `<div class="flash ${flash.err ? 'err' : ''}">${esc(flash.msg)}</div>`
 
   // ---- api ----
 
-  async function apiStatus() {
+  async function apiStatus(req, res) {
     const folders = db.prepare("SELECT id FROM folders WHERE status = 'tracked'").all()
     const pending = {}
     // cheap approximation: files differing from HEAD, grouped by folder
@@ -420,16 +420,21 @@ ${flash ? `<div class="flash ${flash.err ? 'err' : ''}">${esc(flash.msg)}</div>`
       }
     }
     const ghOk = !!(cfg.githubToken || cfg.github.token)
-    let ghLogin = cfg.github.org
-    try {
-      const { checkToken } = await import('./github.js')
-      const info = await checkToken(cfg)
-      ghLogin = `${info.login} @ ${info.org}`
-    } catch {}
+    // GitHub identity is cached so the 4s dashboard poll doesn't burn API quota
+    if (!state.githubInfo || Date.now() - (state.githubInfoAt || 0) > 60000) {
+      try {
+        const { checkToken } = await import('./github.js')
+        state.githubInfo = await checkToken(cfg)
+      } catch (e) {
+        state.githubInfo = { error: e.message }
+      }
+      state.githubInfoAt = Date.now()
+    }
+    const info = state.githubInfo || {}
     json(res, {
       agentAge: state.agentLastSeen ? Date.now() - state.agentLastSeen : 0,
-      githubOk: ghOk,
-      githubLogin: ghLogin,
+      githubOk: ghOk && !info.error,
+      githubLogin: info.login ? `${info.login} @ ${info.org}` : cfg.github.org,
       pending,
       lastScan: state.lastScan,
       lastScanError: state.lastScanError
@@ -466,7 +471,7 @@ ${flash ? `<div class="flash ${flash.err ? 'err' : ''}">${esc(flash.msg)}</div>`
     if (p === '/' && req.method === 'GET') return overview(req, res, flashOf(url))
     if (p === '/activity') return activityPage(req, res)
     if (p === '/settings' && req.method === 'GET') return settingsPage(req, res, flashOf(url))
-    if (p === '/api/status') return apiStatus()
+    if (p === '/api/status') return apiStatus(req, res)
 
     if (p.startsWith('/p/')) {
       const name = decodeURIComponent(p.slice(3))

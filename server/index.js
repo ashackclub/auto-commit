@@ -100,15 +100,20 @@ async function runTick({ manualFolderId = null } = {}) {
 const router = buildRouter({ cfg, db, state, runTick, createAndTrack })
 const server = createServer(async (req, res) => {
   try {
-    const handled = await router(req, res)
-    if (!handled) {
+    await router(req, res)
+    // routes write their own responses; only 404 if nothing was sent
+    if (!res.headersSent) {
       res.writeHead(404, { 'Content-Type': 'text/plain' })
       res.end('not found')
     }
   } catch (e) {
     console.error(e)
-    res.writeHead(500, { 'Content-Type': 'text/plain' })
-    res.end('internal error')
+    if (!res.headersSent) {
+      res.writeHead(500, { 'Content-Type': 'text/plain' })
+      res.end('internal error')
+    } else {
+      res.destroy()
+    }
   }
 })
 
