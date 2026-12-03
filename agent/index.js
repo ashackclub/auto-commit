@@ -4,7 +4,8 @@
 // This is deliberately dumb: all decisions (proposals, commits, backdating) live
 // on the nest. If OneDrive API access ever becomes possible, delete this agent
 // and have the nest poll Microsoft directly — nothing else changes.
-import { watch } from 'node:fs'
+import { watch, createReadStream } from 'node:fs'
+import { once } from 'node:events'
 import { readFile, writeFile, mkdir, stat } from 'node:fs/promises'
 import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -51,30 +52,136 @@ async function rsync(cfg) {
   try {
     const { stdout, stderr } = await pexecFile('rsync', args, { maxBuffer: 8 * 1024 * 1024 })
     if (stderr.trim()) log(`rsync stderr: ${stderr.trim().split('\n').slice(-3).join(' | ')}`)
-    return true
+    return { ok: true }
   } catch (e) {
-    log(`rsync failed: ${(e.stderr || e.message || '').trim().split('\n').slice(-3).join(' | ')}`)
-    return false
+    const err = (e.stderr || e.message || '').trim()
+    log(`rsync failed: ${err.split('\n').slice(-3).join(' | ')}`)
+    // openrsync names the file it choked on: "error: <path>: mmap: Resource deadlock avoided"
+    const m = err.match(/error: (.+?): mmap: Resource deadlock avoided/)
+    return {
+      ok: false,
+      blockedPath: m ? m[1] : null,
+      mmapError: /mmap: Resource deadlock avoided/.test(err)
+    }
   }
 }
 
-async function heartbeat(cfg) {
-  const now = String(Date.now())
+// Drain one file so macOS hydrates it (any read materialises the placeholder).
+async function hydrateFile(file) {
+  let bytes = 0
   try {
-    await pexecFile('ssh', [
-      '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
-      cfg.nestHost, `cat > ${cfg.heartbeatPath}`
-    ], { input: now })
+    const s = createReadStream(file)
+    s.on('data', (c) => (bytes += c.length))
+    s.resume()
+    await once(s, 'end')
   } catch (e) {
-    log(`heartbeat failed: ${e.message}`)
+    log(`hydrate read failed for ${file}: ${e.message}`)
+    return
+  }
+  try {
+    const { stdout } = await pexecFile('stat', ['-f', '%Sf', file])
+    log(`hydrated ${file} (${bytes} bytes, flags now: ${stdout.trim() || 'unknown'})`)
+  } catch {
+    // stat is only for the log
   }
 }
 
-// One big cycle: rsync the tree, then tell the nest we're alive.
+// Drain every dataless placeholder in the tree.
+// (find -flags can't be used: it needs an exact flag match, and these files
+// carry "compressed,dataless" together.)
+async function hydrateAll(cfg) {
+  let listing
+  try {
+    const { stdout } = await pexecFile(
+      'find',
+      [cfg.source, '-type', 'f', '-exec', 'stat', '-f', '%Sf|%N', '{}', '+'],
+      { maxBuffer: 64 * 1024 * 1024 }
+    )
+    listing = stdout
+  } catch {
+    return
+  }
+  const targets = listing
+    .split('\n')
+    .filter((line) => line.includes('dataless'))
+    .map((line) => line.slice(line.indexOf('|') + 1))
+    .filter(Boolean)
+  for (const file of targets) {
+    await hydrateFile(file)
+  }
+}
+
+function heartbeat(cfg) {
+  return new Promise((resolve) => {
+    let done = false
+    const finish = () => {
+      if (done) return
+      done = true
+      resolve()
+    }
+    // execFile's `input` option does not exist (it's sync-only), so write the
+    // timestamp to stdin ourselves and close it - otherwise the remote `cat`
+    // waits for EOF forever and the whole cycle deadlocks.
+    const child = spawn(
+      'ssh',
+      [
+        '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+        '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=3',
+        cfg.nestHost, `cat > ${cfg.heartbeatPath}`
+      ],
+      { stdio: ['pipe', 'ignore', 'ignore'] }
+    )
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL')
+      log('heartbeat timed out after 30s')
+      finish()
+    }, 30000)
+    child.on('error', (e) => {
+      clearTimeout(timer)
+      log(`heartbeat failed: ${e.message}`)
+      finish()
+    })
+    child.on('close', (code) => {
+      clearTimeout(timer)
+      if (code !== 0 && code !== null) log(`heartbeat ssh exited ${code}`)
+      finish()
+    })
+    child.stdin.on('error', () => {}) // broken pipe if ssh dies first
+    child.stdin.end(String(Date.now()))
+  })
+}
+
+// One cycle: rsync, hydrating just the placeholders rsync actually needs to
+// send (a full-tree hydration takes ~60s and OneDrive re-evicts within
+// minutes, so hydrate-on-failure is both correct and cheap).
+let running = false
 async function cycle(cfg) {
-  const ok = await rsync(cfg)
-  if (ok) await heartbeat(cfg)
-  return ok
+  if (running) return false // a slow cycle must not overlap the next tick
+  running = true
+  try {
+    let usedFallback = false
+    for (let attempt = 0; attempt < 300; attempt++) {
+      const r = await rsync(cfg)
+      if (r.ok) return true
+      if (r.blockedPath) {
+        log(`hydrating ${r.blockedPath}`)
+        await hydrateFile(r.blockedPath)
+        continue
+      }
+      if (r.mmapError && !usedFallback) {
+        // mmap failed without naming a file: hydrate everything once
+        usedFallback = true
+        await hydrateAll(cfg)
+        continue
+      }
+      // not a placeholder problem (network, ssh, ...) - the next tick retries
+      return false
+    }
+    return false
+  } finally {
+    running = false
+    await heartbeat(cfg).catch(() => {})
+  }
 }
 
 function debounce(fn, ms) {
