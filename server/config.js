@@ -5,7 +5,9 @@ import os from 'node:os'
 
 const DEFAULTS = {
   port: 4600,
-  host: '127.0.0.1',
+  // 0.0.0.0 so the edge (commit.ashack.club) can reach us; the dashboard is
+  // password-protected and the port is not published beyond the edge.
+  host: '0.0.0.0',
   dataDir: '/root/as-autocommit',
   github: {
     org: 'ashackclub',

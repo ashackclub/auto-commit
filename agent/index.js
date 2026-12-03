@@ -55,7 +55,12 @@ async function rsync(cfg) {
     return { ok: true }
   } catch (e) {
     const err = (e.stderr || e.message || '').trim()
-    log(`rsync failed: ${err.split('\n').slice(-3).join(' | ')}`)
+    // execFile errors carry code/signal; empty stderr + a signal means the
+    // process was killed (e.g. SIGKILL), which e.message alone would hide.
+    const detail = [err, e.code != null && `code=${e.code}`, e.signal && `signal=${e.signal}`]
+      .filter(Boolean)
+      .join(' ')
+    log(`rsync failed: ${detail.split('\n').slice(-3).join(' | ')}`)
     // openrsync names the file it choked on: "error: <path>: mmap: Resource deadlock avoided"
     const m = err.match(/error: (.+?): mmap: Resource deadlock avoided/)
     return {
