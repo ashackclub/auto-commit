@@ -25,7 +25,16 @@ const DEFAULTS = {
   authorName: 'AS Hack Club Auto-Commit',
   authorEmail: 'autocommit@ashack.club',
   password: '',
-  timeZone: 'Europe/London'
+  timeZone: 'Europe/London',
+  // pending saves spanning longer than this collapse into one Bulk Commit
+  bulkSpanMinutes: 240,
+  // shared secret: same value as AUTO_COMMIT_API_KEY in as-hosting's .env
+  apiKey: '',
+  // as-hosting on this box (PORT=5173) — where commit events are pushed
+  asHosting: {
+    url: 'http://127.0.0.1:5173',
+    key: ''
+  }
 }
 
 function configPath(dataDir) {
@@ -47,10 +56,12 @@ export function loadConfig() {
     ...DEFAULTS,
     ...fileCfg,
     github: { ...DEFAULTS.github, ...(fileCfg.github || {}) },
+    asHosting: { ...DEFAULTS.asHosting, ...(fileCfg.asHosting || {}) },
     dataDir,
     // env overrides for secrets
     githubToken: process.env.GITHUB_TOKEN || fileCfg.githubToken || fileCfg.github?.token || '',
-    password: process.env.DASHBOARD_PASSWORD || fileCfg.password || ''
+    password: process.env.DASHBOARD_PASSWORD || fileCfg.password || '',
+    apiKey: process.env.AC_API_KEY || fileCfg.apiKey || ''
   }
   return cfg
 }

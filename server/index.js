@@ -76,12 +76,12 @@ async function readHeartbeat() {
 
 // ---- main loop --------------------------------------------------------------
 
-async function runTick({ manualFolderId = null } = {}) {
+async function runTick({ manualFolderId = null, manualAll = false } = {}) {
   if (state.scanning) {
     // scheduled ticks just skip (the next one in 10s will catch up), but a
     // manual "Commit now" must never silently no-op - wait for the in-flight
     // tick, then run.
-    if (manualFolderId == null) return
+    if (manualFolderId == null && !manualAll) return
     while (state.scanning) await new Promise((r) => setTimeout(r, 50))
   }
   state.scanning = true
@@ -91,7 +91,7 @@ async function runTick({ manualFolderId = null } = {}) {
     const folders = db.prepare("SELECT * FROM folders WHERE status IN ('tracked','paused','conflict')").all()
     for (const f of folders) {
       if (f.status === 'conflict') continue // needs human attention
-      await tickFolder({ db, cfg, folder: f, manual: manualFolderId === f.id })
+      await tickFolder({ db, cfg, folder: f, manual: manualAll || manualFolderId === f.id })
     }
   } catch (e) {
     state.lastScanError = e.message

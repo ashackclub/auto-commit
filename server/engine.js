@@ -6,11 +6,14 @@
 // how a Mac that was offline for 3 changes releases them later while GitHub
 // still shows the time each edit was made.
 import path from 'node:path'
-import { stat, readdir } from 'node:fs/promises'
+import { stat, readdir, readFile } from 'node:fs/promises'
 import * as G from './git.js'
+import { pushEvent } from './notify.js'
 import {
   baseTitle,
   uniqueTitle,
+  bulkTitle,
+  fmtDateTime,
   commitInfo,
   commitBody,
   initialInfo,
@@ -55,6 +58,27 @@ export function shouldRelease({ pending, cfg, now, lastChangeAt, manual = false 
     return { release: true, why: `oldest save older than ${cfg.flushAfterMinutes}m` }
   }
   return { release: false }
+}
+
+// Offline catch-up: pending saves spanning `spanMinutes` (default 240) collapse
+// into ONE bulk entry whose body can name the offline window. Short windows and
+// single saves pass through untouched.
+export function collapseForBulk(entries, spanMinutes) {
+  const spanMs = (spanMinutes || 240) * 60000
+  if (entries.length <= 1 || entries[entries.length - 1].time - entries[0].time < spanMs) {
+    return entries
+  }
+  const first = entries[0]
+  const lastEntry = entries[entries.length - 1]
+  return [
+    {
+      kind: 'bulk',
+      time: lastEntry.time,
+      paths: [...new Set(entries.flatMap((e) => e.paths))],
+      deletePaths: entries.filter((e) => e.kind === 'delete').flatMap((e) => e.paths),
+      window: `${fmtDateTime(first.time)} to ${fmtDateTime(lastEntry.time)}`
+    }
+  ]
 }
 
 // ---- mirror scanning --------------------------------------------------------
@@ -184,7 +208,7 @@ export async function tickFolder({ db, cfg, folder, now = Date.now(), manual = f
   cleanupDeletions(db, folder.id, new Set(deletedPaths))
 
   // Build the pending timeline: edit clusters + deletion groups.
-  const entries = []
+  let entries = []
   for (const c of clusters) {
     entries.push({ kind: 'edit', time: c.time, paths: c.paths })
   }
@@ -211,9 +235,14 @@ export async function tickFolder({ db, cfg, folder, now = Date.now(), manual = f
   const decision = shouldRelease({ pending: entries, cfg, now, lastChangeAt, manual })
   if (!decision.release) return result
 
+  // Offline catch-up: when the pending window spans hours (the Mac was away),
+  // collapse every save into ONE Bulk Commit whose body names the window.
+  entries = collapseForBulk(entries, cfg.bulkSpanMinutes)
+
   // Release each pending save as its own backdated commit.
   const subjects = await G.recentSubjects(gitdir, worktree)
   const seenTitles = new Set(subjects)
+  const hostingTxt = await readHostingTxt(worktree)
   for (const e of entries) {
     try {
       await G.addAll(gitdir, worktree, e.paths)
@@ -224,9 +253,23 @@ export async function tickFolder({ db, cfg, folder, now = Date.now(), manual = f
       const info = e.kind === 'delete'
         ? commitInfo(e.paths.map((p) => ({ name: path.basename(p), kind: 'deleted' })))
         : await describeChanges(gitdir, worktree, e.paths)
-      const title = uniqueTitle(e.time, [...seenTitles])
+      let title
+      if (e.kind === 'bulk') {
+        // Bulk Commit - 03/12/2026 (+ (2) if that day already has one)
+        title = bulkTitle(e.time)
+        let n = 2
+        while (seenTitles.has(title)) {
+          title = `${bulkTitle(e.time)} (${n})`
+          n++
+        }
+      } else {
+        title = uniqueTitle(e.time, [...seenTitles])
+      }
       seenTitles.add(title)
-      const body = commitBody(cfg.commitBodyPrefix, info)
+      const body = commitBody(
+        cfg.commitBodyPrefix,
+        e.kind === 'bulk' ? `Bulk catch-up after being offline: ${e.window}. ${info}` : info
+      )
       const iso = londonIso(e.time)
       const sha = await G.commitBackdated(gitdir, worktree, {
         title,
@@ -248,10 +291,26 @@ export async function tickFolder({ db, cfg, folder, now = Date.now(), manual = f
         person: folder.person,
         folder: folder.folder
       })
-      if (e.kind === 'delete') {
-        for (const p of e.paths) {
-          db.prepare('DELETE FROM deletions WHERE folder_id = ? AND path = ?').run(folder.id, p)
-        }
+      // tell as-hosting (Auto-Commits tab + hosting.txt auto-create + auto-deploy)
+      pushEvent(
+        cfg,
+        {
+          repo: folder.repo,
+          kind: 'commit',
+          sha,
+          title,
+          body,
+          person: folder.person,
+          folder: folder.folder,
+          files: e.paths,
+          committedAt: e.time,
+          hostingTxt
+        },
+        db
+      )
+      const gone = e.kind === 'delete' ? e.paths : e.deletePaths || []
+      for (const p of gone) {
+        db.prepare('DELETE FROM deletions WHERE folder_id = ? AND path = ?').run(folder.id, p)
       }
     } catch (err) {
       await G.resetWorktree(gitdir, worktree).catch(() => {})
@@ -308,6 +367,16 @@ function cleanupDeletions(db, folderId, stillDeleted) {
   }
 }
 
+// Raw contents of the folder's hosting.txt (the site auto-create hint), if any.
+async function readHostingTxt(worktree) {
+  try {
+    const t = await readFile(path.join(worktree, 'hosting.txt'), 'utf8')
+    return t.length <= 20000 ? t : null
+  } catch {
+    return null
+  }
+}
+
 // Describe what changed in an edit save: counts + names by kind.
 async function describeChanges(gitdir, worktree, paths) {
   // -z again: porcelain quotes spaced paths, which would garble the body
@@ -326,8 +395,12 @@ async function describeChanges(gitdir, worktree, paths) {
 
 // ---- repo creation ----------------------------------------------------------
 
-export async function createAndTrack({ db, cfg, folder, now = Date.now() }) {
-  const repo = repoName(folder.person, folder.folder)
+export async function createAndTrack({ db, cfg, folder, repoOverride, now = Date.now() }) {
+  // an admin may propose a different repo name (dashboard or as-hosting tab)
+  const repo =
+    repoOverride && /^[a-z0-9](?:[a-z0-9-]{0,98}[a-z0-9])?$/.test(repoOverride)
+      ? repoOverride
+      : repoName(folder.person, folder.folder)
   const gitdir = path.join(cfg.dataDir, 'repos', `${repo}.git`)
   const worktree = path.join(cfg.dataDir, 'incoming', folder.person, folder.folder)
 
@@ -392,6 +465,24 @@ export async function createAndTrack({ db, cfg, folder, now = Date.now() }) {
     person: folder.person,
     folder: folder.folder
   })
+
+  // let as-hosting know this repo is ours even before its first change
+  pushEvent(
+    cfg,
+    {
+      repo,
+      kind: 'tracked',
+      sha,
+      title: baseTitle(now),
+      body: commitBody(cfg.commitBodyPrefix, initialInfo(files.length)),
+      person: folder.person,
+      folder: folder.folder,
+      files: [],
+      committedAt: now,
+      hostingTxt: await readHostingTxt(worktree)
+    },
+    db
+  )
 
   return { repo, gitdir, sha }
 }

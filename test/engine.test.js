@@ -8,7 +8,7 @@ import { promisify } from 'node:util'
 import path from 'node:path'
 import os from 'node:os'
 import * as G from '../server/git.js'
-import { clusterByMtime, tickFolder, createAndTrack } from '../server/engine.js'
+import { clusterByMtime, tickFolder, createAndTrack, collapseForBulk } from '../server/engine.js'
 import { openDb } from '../server/db.js'
 
 const pexec = promisify(execFile)
@@ -188,4 +188,33 @@ test('files with spaces and unicode in their names are committed', async () => {
   // both files are actually clean in git afterwards
   const rows = await G.status(gitdir, worktree)
   assert.deepEqual(rows, [], `expected clean worktree, got ${JSON.stringify(rows)}`)
+})
+
+test('collapseForBulk leaves short windows and single saves alone', () => {
+  const short = [
+    { kind: 'edit', time: 1000, paths: ['a.txt'] },
+    { kind: 'edit', time: 2000, paths: ['b.txt'] }
+  ]
+  assert.equal(collapseForBulk(short, 240), short)
+  const single = [{ kind: 'edit', time: 1000, paths: ['a.txt'] }]
+  assert.equal(collapseForBulk(single, 240), single)
+})
+
+test('collapseForBulk merges a long offline window into one bulk entry', () => {
+  const hour = 3600000
+  const t0 = Date.parse('2026-12-03T09:15:00Z')
+  const entries = [
+    { kind: 'edit', time: t0, paths: ['a.txt'] },
+    { kind: 'edit', time: t0 + hour, paths: ['b.txt', 'a.txt'] },
+    { kind: 'delete', time: t0 + 6 * hour, paths: ['old.txt'] }
+  ]
+  const out = collapseForBulk(entries, 240)
+  assert.equal(out.length, 1)
+  assert.equal(out[0].kind, 'bulk')
+  assert.equal(out[0].time, t0 + 6 * hour, 'bulk is dated at the last edit')
+  assert.deepEqual([...out[0].paths].sort(), ['a.txt', 'b.txt', 'old.txt'])
+  assert.deepEqual(out[0].deletePaths, ['old.txt'])
+  // window describes date+time -> date+time (DD/MM/YYYY HH:MM)
+  assert.match(out[0].window, /^\d{2}\/\d{2}\/\d{4} \d{2}:\d{2} to \d{2}\/\d{2}\/\d{4} \d{2}:\d{2}$/)
+  assert.match(out[0].window, / to /)
 })

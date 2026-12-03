@@ -58,6 +58,18 @@ export function uniqueTitle(epochMs, existing) {
   return `${time} (${n}) - ${date}`
 }
 
+// 03/12/2026 21:30 — for offline-window descriptions.
+export function fmtDateTime(epochMs) {
+  const p = parts(epochMs)
+  return `${p.day}/${p.month}/${p.year} ${p.hour}:${p.minute}`
+}
+
+// Bulk Commit - 03/12/2026 — one commit covering an offline catch-up.
+export function bulkTitle(epochMs) {
+  const p = parts(epochMs)
+  return `Bulk Commit - ${p.day}/${p.month}/${p.year}`
+}
+
 function plural(n, one, many) {
   return n === 1 ? one : many
 }

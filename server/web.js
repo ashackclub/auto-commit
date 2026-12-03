@@ -162,11 +162,22 @@ export function buildRouter({ cfg, db, state, runTick, createAndTrack }) {
     return false
   }
 
-  async function readBody(req) {
+  async function readRaw(req) {
     const chunks = []
     for await (const c of req) chunks.push(c)
-    const raw = Buffer.concat(chunks).toString('utf8')
-    return Object.fromEntries(new URLSearchParams(raw))
+    return Buffer.concat(chunks).toString('utf8')
+  }
+
+  async function readBody(req) {
+    return Object.fromEntries(new URLSearchParams(await readRaw(req)))
+  }
+
+  // shared-secret check for the machine API used by as-hosting
+  function keyOk(given) {
+    if (!cfg.apiKey || !given) return false
+    const a = Buffer.from(String(given))
+    const b = Buffer.from(cfg.apiKey)
+    return a.length === b.length && timingSafeEqual(a, b)
   }
 
   function redirect(res, to, headers = {}) {
@@ -288,10 +299,10 @@ ${folders.map((f) => folderCard(f, cfg)).join('') || `<div class="empty">No fold
     let actions = ''
     if (f.status === 'new') {
       actions = `
-      <div class="small muted" style="margin:10px 0 4px">Proposed repo</div>
-      <div class="chip">${cfg.github.org}/${esc(proposed)}</div>
-      <form method="post" action="/track/${f.id}" style="margin-top:12px">
-        <button class="btn">Make repo and track changes</button>
+      <form method="post" action="/track/${f.id}" style="margin-top:10px">
+        <label style="margin-top:0">Repo name under ${cfg.github.org}</label>
+        <input name="repo" value="${esc(proposed)}" pattern="[a-z0-9][a-z0-9-]*" required style="font-family:var(--mono)">
+        <button class="btn" style="margin-top:12px">Make repo and track changes</button>
       </form>`
     } else if (f.status === 'tracked' || f.status === 'conflict') {
       const pending = '<span data-pending="' + f.id + '" class="muted small">…</span>'
@@ -361,6 +372,8 @@ ${flash ? `<div class="flash ${flash.err ? 'err' : ''}">${esc(flash.msg)}</div>`
   <input type="number" name="flushAfterMinutes" min="1" max="1440" value="${cfg.flushAfterMinutes}">
   <label>Group changes into one save if within (seconds)</label>
   <input type="number" name="saveGapSeconds" min="5" max="600" value="${cfg.saveGapSeconds}">
+  <label>Collapse an offline gap into one Bulk Commit when pending spans over (minutes)</label>
+  <input type="number" name="bulkSpanMinutes" min="5" max="10080" value="${cfg.bulkSpanMinutes}">
 
   <b style="display:block;margin-top:24px">Commits</b>
   <label>Body prefix</label>
@@ -393,7 +406,7 @@ ${flash ? `<div class="flash ${flash.err ? 'err' : ''}">${esc(flash.msg)}</div>`
 
   // ---- api ----
 
-  async function apiStatus(req, res) {
+  async function buildStatus() {
     const folders = db.prepare("SELECT id FROM folders WHERE status = 'tracked'").all()
     const pending = {}
     // cheap approximation: files differing from HEAD, grouped by folder
@@ -431,14 +444,85 @@ ${flash ? `<div class="flash ${flash.err ? 'err' : ''}">${esc(flash.msg)}</div>`
       state.githubInfoAt = Date.now()
     }
     const info = state.githubInfo || {}
-    json(res, {
+    return {
       agentAge: state.agentLastSeen ? Date.now() - state.agentLastSeen : 0,
       githubOk: ghOk && !info.error,
       githubLogin: info.login ? `${info.login} @ ${info.org}` : cfg.github.org,
       pending,
       lastScan: state.lastScan,
       lastScanError: state.lastScanError
-    })
+    }
+  }
+
+  async function apiStatus(req, res) {
+    json(res, await buildStatus())
+  }
+
+  // full state for as-hosting's Auto-Commits tab
+  async function apiState(req, res) {
+    const status = await buildStatus()
+    const folders = db
+      .prepare(
+        'SELECT id, person, folder, status, repo, last_commit_title, last_commit_at, updated_at FROM folders ORDER BY person, folder'
+      )
+      .all()
+    for (const f of folders) f.proposedRepo = repoName(f.person, f.folder)
+    json(res, { ...status, folders, activity: recentActivity(db, 40) })
+  }
+
+  // control API: as-hosting (or any holder of the key) drives the engine
+  async function apiAction(req, res) {
+    let body
+    try {
+      body = JSON.parse((await readRaw(req)) || '{}')
+    } catch {
+      return json(res, { ok: false, error: 'Invalid JSON' }, 400)
+    }
+    const action = String(body.action || '')
+    const folderId = Number(body.folderId) || null
+    const folder = folderId ? db.prepare('SELECT * FROM folders WHERE id = ?').get(folderId) : null
+    if (folderId && !folder) return json(res, { ok: false, error: 'Unknown folder' }, 404)
+
+    try {
+      if (action === 'track') {
+        if (!folder) return json(res, { ok: false, error: 'folderId is required' }, 400)
+        if (folder.status !== 'new') {
+          return json(res, { ok: false, error: 'Folder is not awaiting approval' }, 409)
+        }
+        const repo = String(body.repo || '').trim().toLowerCase()
+        if (repo && !/^[a-z0-9](?:[a-z0-9-]{0,98}[a-z0-9])?$/.test(repo)) {
+          return json(res, { ok: false, error: 'Repo name: lowercase letters, numbers and dashes only' }, 400)
+        }
+        const { repo: made } = await createAndTrack({ db, cfg, folder, repoOverride: repo || null })
+        return json(res, { ok: true, repo: made })
+      }
+      if (action === 'commit') {
+        await runTick(folderId ? { manualFolderId: folderId } : { manualAll: true })
+        return json(res, { ok: true })
+      }
+      if (action === 'pause' || action === 'resume' || action === 'untrack') {
+        if (!folder) return json(res, { ok: false, error: 'folderId is required' }, 400)
+        if (action === 'pause') {
+          db.prepare("UPDATE folders SET status = 'paused', updated_at = ? WHERE id = ?").run(Date.now(), folder.id)
+          logActivity(db, { level: 'info', message: `Paused ${folder.repo || folder.folder}`, person: folder.person, folder: folder.folder })
+        } else if (action === 'resume') {
+          db.prepare("UPDATE folders SET status = 'tracked', updated_at = ? WHERE id = ?").run(Date.now(), folder.id)
+          logActivity(db, { level: 'info', message: `Resumed ${folder.repo || folder.folder}`, person: folder.person, folder: folder.folder })
+        } else {
+          db.prepare("UPDATE folders SET status = 'new', repo = NULL, gitdir = NULL, updated_at = ? WHERE id = ?").run(Date.now(), folder.id)
+          logActivity(db, { level: 'info', message: `Untracked ${folder.folder}`, person: folder.person, folder: folder.folder })
+        }
+        return json(res, { ok: true })
+      }
+      if (action === 'rescan') {
+        await runTick()
+        return json(res, { ok: true })
+      }
+      return json(res, { ok: false, error: 'Unknown action' }, 400)
+    } catch (e) {
+      if (folder) logActivity(db, { level: 'error', message: `${action} failed: ${e.message}`, person: folder.person, folder: folder.folder })
+      return json(res, { ok: false, error: e.message }, 500)
+    }
   }
 
   // ---- handlers ----
@@ -463,6 +547,17 @@ ${flash ? `<div class="flash ${flash.err ? 'err' : ''}">${esc(flash.msg)}</div>`
       return redirect(res, '/login', { 'Set-Cookie': 'ac_session=; Path=/; HttpOnly; Max-Age=0' })
     }
 
+    // machine API shared with as-hosting: x-api-key instead of a session
+    if (p === '/api/state' || p === '/api/action') {
+      if (!keyOk(req.headers['x-api-key'])) return json(res, { error: 'unauthorized' }, 401)
+      if (p === '/api/state') {
+        if (req.method !== 'GET') return json(res, { error: 'method not allowed' }, 405)
+        return apiState(req, res)
+      }
+      if (req.method !== 'POST') return json(res, { error: 'method not allowed' }, 405)
+      return apiAction(req, res)
+    }
+
     if (!authed(req)) {
       if (p.startsWith('/api/')) return json(res, { error: 'unauthorized' }, 401)
       return redirect(res, '/login')
@@ -483,11 +578,16 @@ ${flash ? `<div class="flash ${flash.err ? 'err' : ''}">${esc(flash.msg)}</div>`
     if (m && req.method === 'POST') {
       const [, action, idRaw] = m
       const id = parseInt(idRaw, 10)
+      const body = await readBody(req)
       const folder = db.prepare('SELECT * FROM folders WHERE id = ?').get(id)
       if (!folder) return redirect(res, '/?err=' + encodeURIComponent('Unknown folder'))
       try {
         if (action === 'track') {
-          const { repo } = await createAndTrack({ db, cfg, folder })
+          const repoOverride = String(body.repo || '').trim().toLowerCase()
+          if (repoOverride && !/^[a-z0-9](?:[a-z0-9-]{0,98}[a-z0-9])?$/.test(repoOverride)) {
+            return redirect(res, `/p/${encodeURIComponent(folder.person)}?err=${encodeURIComponent('Repo name: lowercase letters, numbers and dashes only')}`)
+          }
+          const { repo } = await createAndTrack({ db, cfg, folder, repoOverride: repoOverride || null })
           return redirect(res, `/p/${encodeURIComponent(folder.person)}?ok=${encodeURIComponent('Created ' + cfg.github.org + '/' + repo)}`)
         }
         if (action === 'commit') {
@@ -526,6 +626,7 @@ ${flash ? `<div class="flash ${flash.err ? 'err' : ''}">${esc(flash.msg)}</div>`
       cfg.quietSeconds = num('quietSeconds', 5, 3600)
       cfg.flushAfterMinutes = num('flushAfterMinutes', 1, 1440)
       cfg.saveGapSeconds = num('saveGapSeconds', 5, 600)
+      cfg.bulkSpanMinutes = num('bulkSpanMinutes', 5, 10080)
       cfg.commitBodyPrefix = body.commitBodyPrefix || cfg.commitBodyPrefix
       cfg.repoVisibility = body.repoVisibility === 'private' ? 'private' : 'public'
       if (body.githubToken) cfg.githubToken = body.githubToken
